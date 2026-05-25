@@ -1,0 +1,449 @@
+# Importa OpenCV, la libreria principal de vision por computadora
+import cv2
+# Importa las clases necesarias de pyzbar para decodear barcodes
+from pyzbar.pyzbar import decode, Decoded, Rect, Point
+# Importa numpy para operaciones con arrays y matrices numericas
+import numpy as np
+
+# ==========================================================
+# CAMARA
+# ==========================================================
+
+# Abre la camara 0 (la primera camara disponible en el sistema)
+cap = cv2.VideoCapture(0)
+
+# Resolucion 640x480 en lugar de 1280x720
+# Razon: 640x480 tiene 4 veces menos pixeles que 1280x720
+# Cada pipeline procesa todos los pixeles del frame, asi que
+# bajar la resolucion es el cambio mas grande posible en velocidad
+# Para leer barcodes no se necesita alta resolucion: pyzbar
+# puede leer un CODE128 con barras de apenas 2-3 px de ancho
+cap.set(cv2.CAP_PROP_FRAME_WIDTH,  640)
+cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+
+# Reduce el buffer interno de la camara a 1 frame
+# Sin esto OpenCV acumula varios frames en cola y el video se ve atrasado
+cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+
+# Verifica que la camara se haya abierto correctamente
+if not cap.isOpened():
+    print("No se pudo abrir la camara")
+    exit()
+
+# ==========================================================
+# COLORES EN FORMATO BGR (Blue, Green, Red)
+# OpenCV usa BGR en lugar del RGB convencional
+# ==========================================================
+
+# Verde puro, color principal del HUD estilo Pip-Boy
+GREEN      = (0, 255, 0)
+# Verde muy oscuro, para el fondo semitransparente del HUD
+DARK_GREEN = (0, 70, 0)
+# Cian, para dibujar el rectangulo rotado (minAreaRect)
+CYAN       = (0, 255, 255)
+# Azul, para dibujar el poligono exacto del barcode
+BLUE       = (255, 0, 0)
+# Amarillo, para la etiqueta de texto sobre el barcode
+YELLOW     = (0, 215, 255)
+
+# ==========================================================
+# FUNCION: VACIAR BUFFER DE CAMARA
+# Descarta frames acumulados para reducir el delay
+# ==========================================================
+
+def flush_camera(cap, n=2):
+    # grab() descarta un frame del buffer sin decodificarlo
+    # Es mucho mas rapido que read() porque no transfiere la imagen a RAM
+    # n=2 descarta 2 frames: suficiente para vaciar el buffer de 1 que configuramos
+    for _ in range(n):
+        cap.grab()
+
+# ==========================================================
+# FUNCION: CORRECCION DE GAMMA
+# Levanta los pixeles oscuros de forma no lineal.
+# Con gamma < 1.0 los oscuros suben mucho y los brillantes casi no cambian.
+# Usada solo en la pipeline de baja luminosidad (pipeline 5).
+# Formula: salida = (entrada / 255) ^ gamma * 255
+# ==========================================================
+
+def apply_gamma(img, gamma=0.5):
+    # Construye una tabla de lookup de 256 entradas
+    # La posicion i guarda el valor de salida para un pixel con valor i
+    # La curva de potencia con gamma<1 estira los valores bajos hacia arriba
+    table = np.array([
+        ((i / 255.0) ** gamma) * 255
+        for i in np.arange(256)
+    ], dtype=np.uint8)
+
+    # cv2.LUT aplica la tabla a cada pixel: rapido porque es una simple consulta de tabla
+    return cv2.LUT(img, table)
+
+# ==========================================================
+# FUNCION: CONSTRUIR PIPELINES DE PREPROCESAMIENTO
+# Genera 6 versiones del frame para cubrir distintas condiciones.
+# Solo se calculan todas al inicio; en deteccion se prueban en orden
+# y se para en cuanto una tiene exito (las demas no se usan).
+# ==========================================================
+
+def build_pipelines(frame):
+
+    # Convierte BGR a escala de grises: pyzbar solo acepta imagenes de un canal
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+
+    # CLAHE (Contrast Limited Adaptive Histogram Equalization)
+    # clipLimit=2.0: cuanto puede amplificarse el contraste en cada bloque
+    # tileGridSize=(8,8): divide la imagen en bloques de 8x8 px y ecualiza cada uno
+    # Mucho mejor que equalizeHist global porque adapta el contraste zona por zona
+    clahe = cv2.createCLAHE(clipLimit=2.
+0, tileGridSize=(8, 8))
+
+    # Aplica CLAHE al gris: imagen con contraste local mejorado
+    eq = clahe.apply(gray)
+
+    # --- PIPELINE 0: CLAHE + Gauss 5x5 + Otsu ---
+    # Otsu analiza el histograma completo y elige el umbral que mejor separa
+    # los dos picos (barras negras vs fondo blanco)
+    # Blur 5x5 suaviza ruido fino antes de umbralizar para evitar punteado
+    blur0 = cv2.GaussianBlur(eq, (5, 5), 0)
+    _, t0 = cv2.threshold(blur0, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+
+    # --- PIPELINE 1: CLAHE + Gauss 3x3 + umbral fijo 100 ---
+    # Umbral fijo de 100 preserva mas pixeles oscuros que Otsu
+    # cuando el barcode esta bien iluminado y tiene buen contraste
+    # Blur 3x3 suaviza menos para conservar mejor los bordes de las barras
+    blur1 = cv2.GaussianBlur(eq, (3, 3), 0)
+    _, t1 = cv2.threshold(blur1, 100, 255, cv2.THRESH_BINARY)
+
+    # --- PIPELINE 2: Adaptativo Gaussian sobre gris crudo ---
+    # Calcula un umbral diferente para cada zona de 15x15 px del frame
+    # Ideal para barcodes con gradiente de luz: un lado iluminado, el otro en sombra
+    # Trabaja sobre el gris sin CLAHE para no combinar dos correcciones de contraste
+    blur2 = cv2.GaussianBlur(gray, (3, 3), 0)
+    t2 = cv2.adaptiveThreshold(
+        blur2, 255,
+        cv2.ADAPTIVE_THRESH_GAUSSIAN_C,  # umbral = media gaussiana del vecindario
+        cv2.THRESH_BINARY,
+        15,                              # vecindario de 15x15 px
+        8                                # constante restada a la media local
+    )
+
+    # --- PIPELINE 3: Sharpening + Otsu ---
+    # El kernel de sharpening realza los bordes de las barras antes de umbralizar
+    # Especialmente util para barcodes inclinados donde rotar borroneaba las barras
+    kernel_sharp = np.array([
+        [ 0, -1,  0],   # resta el pixel de arriba
+        [-1,  5, -1],   # el centro vale 5x, los 4 vecinos directos restan 1 cada uno
+        [ 0, -1,  0]    # resta el pixel de abajo
+    ], dtype=np.float32)
+    sharp = cv2.filter2D(eq, -1, kernel_sharp)        # convolucion con el kernel
+    sharp = np.clip(sharp, 0, 255).astype(np.uint8)   # recorta valores fuera de [0,255]
+    blur3 = cv2.GaussianBlur(sharp, (3, 3), 0)        # suaviza levemente tras el realce
+    _, t3 = cv2.threshold(blur3, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+
+    # --- PIPELINE 4: Invertida de Otsu ---
+    # Algunos barcodes tienen barras claras sobre fondo oscuro (etiquetas invertidas)
+    # Invertir blanco<->negro los convierte al caso estandar que pyzbar espera
+    t4 = cv2.bitwise_not(t0)
+
+    # --- PIPELINE 5: Gamma + CLAHE agresivo + Otsu  [BAJA LUZ] ---
+    # Gamma 0.45 levanta los pixeles muy oscuros antes del CLAHE
+    # CLAHE con clipLimit=4.0 amplifica mucho mas el contraste local
+    # Esta combinacion hace detectables barcodes que con luz normal serian invisibles
+    gamma_img    = apply_gamma(gray, gamma=0.45)
+    clahe_strong = cv2.createCLAHE(clipLimit=4.0, tileGridSize=(8, 8))
+    eq_strong    = clahe_strong.apply(gamma_img)
+    blur5        = cv2.GaussianBlur(eq_strong, (5, 5), 0)
+    _, t5        = cv2.threshold(blur5, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+
+    # Devuelve las 6 pipelines, el gris crudo y el CLAHE normal (para mostrar en ventana)
+    return [t0, t1, t2, t3, t4, t5], gray, eq
+
+# ==========================================================
+# FUNCION: DESKEW Y RE-DETECCION
+# Si el barcode esta inclinado, recorta su ROI,
+# lo endereza y vuelve a intentar la deteccion.
+# Solo se llama como fallback cuando las 6 pipelines fallan.
+# ==========================================================
+
+def deskew_and_decode(frame, barcode):
+
+    # Obtiene los puntos del poligono que delimita el barcode
+    points = barcode.polygon
+
+    # Sin poligono valido no se puede calcular el angulo
+    if not points or len(points) < 3:
+        return []
+
+    # Convierte los puntos a array numpy float32 para minAreaRect
+    pts = np.array([[p.x, p.y] for p in points], dtype=np.float32)
+
+    # Calcula el rectangulo rotado minimo que encierra el poligono
+    rect = cv2.minAreaRect(pts)
+# Extrae el angulo de rotacion reportado por OpenCV (entre -90 y 0)
+    angle = rect[-1]
+
+    # Normaliza: si es menor a -45 el lado largo es vertical, sumamos 90 para corregir
+    if angle < -45:
+        angle += 90
+
+    # Con menos de 2 grados de inclinacion pyzbar lo lee directamente
+    if abs(angle) < 2:
+        return []
+
+    # Centro y dimensiones del rectangulo minimo
+    cx, cy = rect[0]
+    rw, rh = rect[1]
+
+    # 30% de padding para no cortar bordes al rotar
+    padding = 0.30
+    rw = int(rw * (1 + padding))
+    rh = int(rh * (1 + padding))
+
+    # Limites del recorte, respetando los bordes del frame
+    x1 = max(0, int(cx - rw))
+    y1 = max(0, int(cy - rh))
+    x2 = min(frame.shape[1], int(cx + rw))
+    y2 = min(frame.shape[0], int(cy + rh))
+
+    # Recorta el ROI
+    roi = frame[y1:y2, x1:x2]
+    if roi.size == 0:
+        return []
+
+    # Dimensiones del ROI
+    h, w = roi.shape[:2]
+
+    # Matriz de rotacion centrada en el centro del ROI
+    M = cv2.getRotationMatrix2D((w // 2, h // 2), angle, 1.0)
+
+    # Rota el ROI para enderezar el barcode
+    rotated = cv2.warpAffine(roi, M, (w, h),
+                             flags=cv2.INTER_LINEAR,
+                             borderMode=cv2.BORDER_REPLICATE)
+
+    # Convierte a gris si todavia es BGR
+    gray_roi = cv2.cvtColor(rotated, cv2.COLOR_BGR2GRAY) \
+               if len(rotated.shape) == 3 else rotated
+
+    # CLAHE normal sobre el ROI rotado
+    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+    eq    = clahe.apply(gray_roi)
+
+    # Sharpening para recuperar nitidez perdida al interpolar la rotacion
+    kernel_sharp = np.array([[0,-1,0],[-1,5,-1],[0,-1,0]], np.float32)
+    sharp = cv2.filter2D(eq, -1, kernel_sharp)
+    sharp = np.clip(sharp, 0, 255).astype(np.uint8)
+
+    # Pipeline de baja luz para el ROI: gamma + CLAHE agresivo
+    gamma_roi = apply_gamma(gray_roi, gamma=0.45)
+    clahe_s   = cv2.createCLAHE(clipLimit=4.0, tileGridSize=(8, 8))
+    eq_s      = clahe_s.apply(gamma_roi)
+
+    # Blur y umbralizado de cada variante del ROI
+    b_eq    = cv2.GaussianBlur(eq,    (3, 3), 0)
+    b_sharp = cv2.GaussianBlur(sharp, (3, 3), 0)
+    b_gamma = cv2.GaussianBlur(eq_s,  (5, 5), 0)
+
+    _, t_otsu  = cv2.threshold(b_eq,    0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    _, t_sharp = cv2.threshold(b_sharp, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    _, t_gamma = cv2.threshold(b_gamma, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    t_inv      = cv2.bitwise_not(t_otsu)   # invertida para barras claras sobre oscuro
+
+    results = []
+    # Prueba las 4 variantes; para en cuanto alguna detecta algo
+    for img in [t_otsu, t_sharp, t_gamma, t_inv]:
+        found = decode(img)
+        results.extend(found)
+        if found:
+            break
+
+    return results
+
+# ==========================================================
+# FUNCION: DETECCION COMPLETA MULTI-PIPELINE
+# Primero prueba las 6 pipelines sobre el frame completo.
+# Solo si todas fallan, intenta el deskew como ultimo recurso.
+# El deskew ya no corre siempre: esto ahorra mucho tiempo
+# cuando el barcode se detecta normalmente (el caso mas comun).
+# ==========================================================
+
+def detect_all(frame):
+
+    # Genera las 6 imagenes procesadas del frame
+    pipelines, gray, enhanced = build_pipelines(frame)
+
+    # Set para evitar duplicados (mismo contenido y mismo tipo)
+    seen    = set()
+    results = []
+
+    # Guarda cual pipeline tuvo exito (para mostrarlo en debug si se quisiera)
+    winning_pipe = None
+
+    # Prueba cada pipeline en orden; para al primer exito
+    for i, pipe_img in enumerate(pipelines):
+        for bc in decode(pipe_img):
+            key = (bc.data, bc.type)
+            if key not in seen:
+                seen.add(key)
+                results.append(bc)
+        if results:
+            winning_pipe = i   # guarda el indice de la pipeline ganadora
+            break
+
+    # --- FALLBACK: Deskew ---
+    # Solo se ejecuta si NINGUNA pipeline detecto el barcode
+    # Antes corria siempre despues de la deteccion normal, lo cual era innecesario
+# y costoso cuando el barcode ya habia sido leido correctamente
+    if not results:
+        # Intenta detectar algo en cualquier zona del frame con un escaneo rapido
+        # usando solo la pipeline 0 (la mas rapida) para tener puntos de referencia
+        quick_scan = decode(pipelines[0])
+        for bc in quick_scan:
+            # Si encuentra algo inclinado, aplica deskew
+            for dbc in deskew_and_decode(frame, bc):
+                key = (dbc.data, dbc.type)
+                if key not in seen:
+                    seen.add(key)
+                    results.append(dbc)
+            if results:
+                break
+
+    # Devuelve barcodes encontrados, gris crudo, CLAHE normal, y pipeline 0 para debug
+    return results, gray, enhanced, pipelines[0]
+
+# ==========================================================
+# FUNCION: DIBUJAR BARCODE EN EL FRAME
+# ==========================================================
+
+def draw_barcode(frame, barcode):
+
+    # Extrae bounding box axis-aligned (rectangulo recto, sin rotacion)
+    x, y, w, h = barcode.rect
+
+    # Centro del bounding box en pixeles
+    cx = x + w // 2
+    cy = y + h // 2
+
+    # Rectangulo bounding box en verde
+    cv2.rectangle(frame, (x, y), (x+w, y+h), GREEN, 2)
+
+    # Circulo solido en el centroide (-1 = relleno)
+    cv2.circle(frame, (cx, cy), 5, GREEN, -1)
+
+    # Puntos del poligono exacto del barcode (las 4 esquinas reales)
+    points = barcode.polygon
+
+    if points and len(points) >= 4:
+
+        # Array numpy de enteros para las funciones de dibujo de OpenCV
+        pts_np = np.array([[p.x, p.y] for p in points], dtype=np.int32)
+
+        # Poligono exacto en azul (True = cerrado, une ultimo con primero)
+        cv2.polylines(frame, [pts_np], True, BLUE, 2)
+
+        # Rectangulo rotado minimo en cian
+        rect = cv2.minAreaRect(pts_np)
+        box  = np.int32(cv2.boxPoints(rect))
+        cv2.drawContours(frame, [box], 0, CYAN, 2)
+
+        # Orientacion: directo de los pixeles del bounding box
+        # Si el barcode es mas ancho que alto = Horizontal, sino = Vertical
+        orientation = "Horizontal" if w > h else "Vertical"
+
+    else:
+        orientation = "Desconocida"
+
+    # Etiqueta con el valor del barcode flotando 10px arriba del bounding box
+    label = barcode.data.decode("utf-8")[:30]
+    cv2.putText(frame, label, (x, y - 10),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.55, YELLOW, 1)
+
+    return cx, cy, orientation
+
+# ==========================================================
+# LOOP PRINCIPAL
+# ==========================================================
+
+while True:
+
+    # Descarta frames viejos del buffer antes de leer
+    # Garantiza que cap.read() devuelva el frame mas reciente
+    flush_camera(cap, n=2)
+
+    # Lee el frame actual de la camara
+    ret, frame = cap.read()
+    if not ret:
+        break
+
+    # Deteccion: 6 pipelines sobre el frame, deskew solo si todo falla
+    barcodes, gray, enhanced, thresh_display = detect_all(frame)
+
+    # Solo se usa el primer barcode detectado (sistema para un barcode a la vez)
+    if barcodes:
+        bc0           = barcodes[0]                  # toma el primer resultado
+        barcode_value = bc0.data.decode("utf-8")     # decodifica bytes a string
+        barcode_type  = bc0.type                     # tipo: CODE128, QR, EAN13, etc.
+        cx0, cy0, orientation0 = draw_barcode(frame, bc0)  # dibuja y obtiene datos
+    else:
+        # Valores por defecto cuando no hay barcode en pantalla
+        barcode_value = "---"
+        barcode_type  = "---"
+        cx0 = cy0     = 0
+        orientation0  = "---"
+
+    # ==========================================================
+    # HUD ESTILO PIP-BOY
+    # ==========================================================
+
+    # Copia del frame para el fondo semitransparente
+    overlay = frame.copy()
+
+    # Rectangulo de fondo verde oscuro solido sobre la copia
+    cv2.rectangle(overlay, (10, 10), (440, 130), DARK_GREEN, -1)
+
+    # Mezcla 40% overlay + 60% frame original = efecto semitransparente
+    cv2.addWeighted(overlay, 0.4, frame, 0.6, 0, frame)
+# Borde del HUD en verde brillante
+    cv2.rectangle(frame, (10, 10), (440, 130), GREEN, 1)
+
+    # Cuatro lineas de informacion (sin DETECTED, es un barcode a la vez)
+    info = [
+        f"TYPE     : {barcode_type}",       # tipo de barcode
+        f"VALUE    : {barcode_value[:28]}", # valor (truncado a 28 chars para que quepa)
+        f"CENTROID : ({cx0}, {cy0})",       # posicion del centro en pixeles
+        f"POSITION : {orientation0}",       # Horizontal o Vertical
+    ]
+
+    # Dibuja cada linea separada 26 px verticalmente empezando en y=32
+    for i, text in enumerate(info):
+        cv2.putText(frame, text, (20, 32 + i * 26),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, GREEN, 1)
+
+    # Titulo del sistema debajo del HUD
+    cv2.putText(frame, "BARCODE VISION SYSTEM v2",
+                (20, 150), cv2.FONT_HERSHEY_SIMPLEX, 0.6, GREEN, 1)
+
+    # ==========================================================
+    # VENTANAS: solo las dos necesarias
+    # ==========================================================
+
+    # Frame principal con HUD y dibujos del barcode
+    cv2.imshow("Original", frame)
+
+    # Umbralizado de la pipeline 0 para debug visual
+    cv2.imshow("Threshold", thresh_display)
+
+    # Espera 1ms por tecla; 'q' termina
+    # & 0xFF es mascara necesaria en sistemas de 64 bits
+    if cv2.waitKey(1) & 0xFF == ord('q'):
+        break
+
+# ==========================================================
+# LIMPIEZA AL SALIR
+# ==========================================================
+
+# Libera la camara
+cap.release()
+
+# Cierra todas las ventanas de OpenCV
+cv2.destroyAllWindows()
